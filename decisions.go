@@ -10,7 +10,6 @@ import (
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"math"
 	"mime"
@@ -68,7 +67,7 @@ func (h *Handler) serveDecision(w http.ResponseWriter, r *http.Request, systemOn
 	}
 	result, err := h.decider.Decide(r.Context(), req)
 	if err == nil {
-		var response map[string]any
+		var response jsontext.Value
 		response, err = encodeDecision(req, result, systemOne)
 		if err == nil {
 			internalprotocol.WriteJSON(w, http.StatusOK, response)
@@ -111,8 +110,20 @@ func decodeDecision(body []byte, systemOne bool) (decision.Request, *chat.Error)
 			}
 			q.Type = decision.Binary
 		case decision.Choice:
-			if err := validateDecisionChoices(q.Choices); err != nil {
-				return decision.Request{}, questionError(i, err.Error())
+			if !validDecisionChoiceCount(len(q.Choices)) {
+				return decision.Request{}, questionError(i, "choice requires 2 to 255 options")
+			}
+			seen := make(map[any]struct{}, len(q.Choices))
+			for _, choice := range q.Choices {
+				switch value := choice.Value; value.(type) {
+				case string, bool:
+					if _, exists := seen[value]; exists {
+						return decision.Request{}, questionError(i, "choice values must be unique")
+					}
+					seen[value] = struct{}{}
+				default:
+					return decision.Request{}, questionError(i, "choice values must be strings or booleans")
+				}
 			}
 		default:
 			return decision.Request{}, questionError(i, "type must be predicate or choice")
@@ -140,8 +151,16 @@ func decodeSystemOne(body []byte) (decision.Request, *chat.Error) {
 	switch wire.State.Kind() {
 	case '"':
 	case '[', '{':
-		if err := validateDecisionState(wire.State); err != nil {
-			return decision.Request{}, internalwire.Error("body", err.Error(), err)
+		decoder := jsontext.NewDecoder(bytes.NewReader(wire.State))
+		for decoder.PeekKind() != 0 {
+			switch token, err := decoder.ReadToken(); {
+			case err != nil || decoder.StackDepth() > 64:
+				return decision.Request{}, chat.Invalid("body", "state must be JSON with at most 64 nested levels")
+			case token.Kind() == '0':
+				if _, err := strconv.ParseFloat(token.String(), 64); err != nil {
+					return decision.Request{}, chat.Invalid("body", "state numbers must be finite")
+				}
+			}
 		}
 	default:
 		return decision.Request{}, chat.Invalid("state", "state must be a JSON string, object, or array")
@@ -215,42 +234,7 @@ func questionError(index int, message string) *chat.Error {
 
 func validDecisionChoiceCount(count int) bool { return count >= 2 && count <= 255 }
 
-func validateDecisionChoices(choices []decision.Option) error {
-	if !validDecisionChoiceCount(len(choices)) {
-		return errors.New("choice requires 2 to 255 options")
-	}
-	seen := make(map[any]struct{}, len(choices))
-	for _, choice := range choices {
-		switch choice.Value.(type) {
-		case string, bool:
-		default:
-			return errors.New("choice values must be strings or booleans")
-		}
-		if _, exists := seen[choice.Value]; exists {
-			return errors.New("choice values must be unique")
-		}
-		seen[choice.Value] = struct{}{}
-	}
-	return nil
-}
-
-func validateDecisionState(state jsontext.Value) error {
-	decoder := jsontext.NewDecoder(bytes.NewReader(state))
-	for {
-		switch token, err := decoder.ReadToken(); {
-		case err == io.EOF:
-			return nil
-		case err != nil || decoder.StackDepth() > 64:
-			return errors.New("state must be JSON with at most 64 nested levels")
-		case token.Kind() == '0':
-			if _, err := strconv.ParseFloat(token.String(), 64); err != nil {
-				return errors.New("state numbers must be finite")
-			}
-		}
-	}
-}
-
-func encodeDecision(req decision.Request, result decision.Result, systemOne bool) (map[string]any, error) {
+func encodeDecision(req decision.Request, result decision.Result, systemOne bool) (jsontext.Value, error) {
 	u := result.Usage
 	switch {
 	case result.Model != "" && (strings.TrimSpace(result.Model) == "" || !utf8.ValidString(result.Model)):
@@ -266,46 +250,54 @@ func encodeDecision(req decision.Request, result decision.Result, systemOne bool
 		return nil, errors.New("decide: usage exceeds OpenAI's token count range")
 	}
 
-	named := make(map[string]map[string]any)
-	ordered := make([]map[string]any, 0, len(req.Questions))
+	// The model and request strings have already been validated as UTF-8.
+	body, _ := jsontext.AppendQuote(append(make([]byte, 0, 256), `{"model":`...), cmp.Or(result.Model, req.Model))
+	body = fmt.Appendf(body, `,"usage":{"input_tokens":%d,"output_tokens":%d`, u.Input, u.Output)
+	if systemOne {
+		body = append(body, `},"answers":{`...)
+	} else {
+		body = fmt.Appendf(body, `,"total_tokens":%d,"input_tokens_details":{"cached_tokens":%d,"cache_write_tokens":0},`+
+			`"output_tokens_details":{"reasoning_tokens":%d}},"answers":[`, total, u.Cached, u.Reasoning)
+	}
 	for i, q := range req.Questions {
-		answer, err := encodeDecisionAnswer(q, result.Answers[i], systemOne)
+		if i > 0 {
+			body = append(body, ',')
+		}
+		switch {
+		case systemOne:
+			body, _ = jsontext.AppendQuote(body, q.Name)
+			body = append(body, ':', '{')
+		case q.Name == "":
+			body = append(body, `{"name":null,`...)
+		default:
+			body, _ = jsontext.AppendQuote(append(body, `{"name":`...), q.Name)
+			body = append(body, ',')
+		}
+		var err error
+		body, err = appendDecisionAnswer(body, q, result.Answers[i], systemOne)
 		if err != nil {
 			return nil, fmt.Errorf("decide: question %d: %w", i+1, err)
 		}
-		if systemOne {
-			named[q.Name] = answer
-		} else {
-			answer["name"] = nil
-			if q.Name != "" {
-				answer["name"] = q.Name
-			}
-			ordered = append(ordered, answer)
-		}
+		body = append(body, '}')
 	}
-	model := cmp.Or(result.Model, req.Model)
 	if systemOne {
-		usage := jsontext.Value(fmt.Appendf(nil, `{"input_tokens":%d,"output_tokens":%d}`, u.Input, u.Output))
-		return map[string]any{"model": model, "usage": usage, "answers": named}, nil
+		return append(body, "}}"...), nil
 	}
-	usage := jsontext.Value(fmt.Appendf(nil, `{"input_tokens":%d,"output_tokens":%d,"total_tokens":%d,`+
-		`"input_tokens_details":{"cached_tokens":%d,"cache_write_tokens":0},"output_tokens_details":{"reasoning_tokens":%d}}`,
-		u.Input, u.Output, total, u.Cached, u.Reasoning))
-	return map[string]any{"model": model, "usage": usage, "answers": ordered}, nil
+	return append(body, "]}"...), nil
 }
 
-func encodeDecisionAnswer(q decision.Question, a decision.Answer, systemOne bool) (map[string]any, error) {
+func appendDecisionAnswer(body []byte, q decision.Question, a decision.Answer, systemOne bool) ([]byte, error) {
 	switch {
 	case a.Refused && systemOne:
 		return nil, errors.New("System One cannot encode a refusal")
 	case a.Refused:
-		return map[string]any{"type": "refusal"}, nil
+		return append(body, `"type":"refusal"`...), nil
 	case q.Type == decision.Binary && !validDecisionProbability(a.Probability):
 		return nil, errors.New("invalid binary probability")
 	case q.Type == decision.Binary && systemOne:
-		return map[string]any{"type": "noul", "noul": a.Probability}, nil
+		return jsontext.AppendFloat(append(body, `"type":"noul","noul":`...), a.Probability, 64), nil
 	case q.Type == decision.Binary:
-		return map[string]any{"type": "predicate", "probability": a.Probability}, nil
+		return jsontext.AppendFloat(append(body, `"type":"predicate","probability":`...), a.Probability, 64), nil
 	case !validDecisionProbability(a.Confidence) || len(a.Probabilities) != len(q.Choices):
 		return nil, errors.New("invalid choice answer")
 	}
@@ -320,25 +312,35 @@ func encodeDecisionAnswer(q decision.Question, a decision.Answer, systemOne bool
 		return nil, fmt.Errorf("probabilities sum to %g", sum)
 	}
 	winner := slices.Index(a.Probabilities, slices.Max(a.Probabilities))
-	answer := map[string]any{"type": "choice", "confidence": a.Confidence, "choice": q.Choices[winner].Value}
+	body = jsontext.AppendFloat(append(body, `"type":"choice","confidence":`...), a.Confidence, 64)
+	body = appendDecisionValue(append(body, `,"choice":`...), q.Choices[winner].Value)
+	open, close := byte('['), byte(']')
 	if systemOne {
-		probabilities := make(map[string]float64, len(q.Choices))
-		for i, option := range q.Choices {
-			probabilities[option.Value.(string)] = a.Probabilities[i]
-		}
-		answer["probabilities"] = probabilities
-	} else {
-		type probability struct {
-			Value       any     `json:"value"`
-			Probability float64 `json:"probability"`
-		}
-		probabilities := make([]probability, len(q.Choices))
-		for i, option := range q.Choices {
-			probabilities[i] = probability{option.Value, a.Probabilities[i]}
-		}
-		answer["probabilities"] = probabilities
+		open, close = '{', '}'
 	}
-	return answer, nil
+	body = append(append(body, `,"probabilities":`...), open)
+	for i, option := range q.Choices {
+		if i > 0 {
+			body = append(body, ',')
+		}
+		if systemOne {
+			body, _ = jsontext.AppendQuote(body, option.Value.(string))
+			body = jsontext.AppendFloat(append(body, ':'), a.Probabilities[i], 64)
+		} else {
+			body = appendDecisionValue(append(body, `{"value":`...), option.Value)
+			body = jsontext.AppendFloat(append(body, `,"probability":`...), a.Probabilities[i], 64)
+			body = append(body, '}')
+		}
+	}
+	return append(body, close), nil
+}
+
+func appendDecisionValue(body []byte, value any) []byte {
+	if s, ok := value.(string); ok {
+		body, _ = jsontext.AppendQuote(body, s)
+		return body
+	}
+	return strconv.AppendBool(body, value.(bool))
 }
 
 func validDecisionProbability(p float64) bool { return p >= 0 && p <= 1 }

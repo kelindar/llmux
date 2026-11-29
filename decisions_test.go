@@ -29,26 +29,26 @@ func TestDecisionProtocols(t *testing.T) {
 			assert.Equal(t, "guard", req.Model)
 			assert.JSONEq(t, `"sample"`, string(req.Input))
 			assert.Equal(t, []decision.Question{
-				{Name: "z", Type: decision.Binary, Instructions: "Does it pass?"},
+				{Name: "z\n", Type: decision.Binary, Instructions: "Does it pass?"},
 				{Name: "a", Type: decision.Choice, Instructions: "Pick the exact type.", Choices: []decision.Option{
 					{Value: false}, {Value: "false", Description: "Text"},
 				}},
 				{Type: decision.Binary, Instructions: "Can you answer?"},
 			}, req.Questions)
-			return decision.Result{Model: "guard-v1", Usage: chat.Usage{Input: 10, Output: 3, Total: 13, Cached: 2, Reasoning: 1}, Answers: []decision.Answer{
+			return decision.Result{Model: "guard\"v1", Usage: chat.Usage{Input: 10, Output: 3, Total: 13, Cached: 2, Reasoning: 1}, Answers: []decision.Answer{
 				{Probability: 0},
 				{Probabilities: []float64{0.5, 0.5}, Confidence: 0.4},
 				{Refused: true},
 			}}, nil
 		})))
 		recorder := postJSON(t, handler, "/decisions", `{"model":"guard","input":"sample","questions":[
-			{"name":"z","type":"predicate","instructions":"Does it pass?"},
+			{"name":"z\n","type":"predicate","instructions":"Does it pass?"},
 			{"name":"a","type":"choice","instructions":"Pick the exact type.","choices":[{"value":false},{"value":"false","description":"Text"}]},
 			{"type":"predicate","instructions":"Can you answer?"}
 		]}`, nil)
 		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 		body := decodeResponse(t, recorder)
-		assert.Equal(t, "guard-v1", body["model"])
+		assert.Equal(t, "guard\"v1", body["model"])
 		usage := body["usage"].(map[string]any)
 		assert.Equal(t, float64(10), usage["input_tokens"])
 		assert.Equal(t, float64(3), usage["output_tokens"])
@@ -56,7 +56,7 @@ func TestDecisionProtocols(t *testing.T) {
 		assert.Equal(t, float64(2), usage["input_tokens_details"].(map[string]any)["cached_tokens"])
 		assert.Equal(t, float64(1), usage["output_tokens_details"].(map[string]any)["reasoning_tokens"])
 		assert.Equal(t, []any{
-			map[string]any{"type": "predicate", "name": "z", "probability": float64(0)},
+			map[string]any{"type": "predicate", "name": "z\n", "probability": float64(0)},
 			map[string]any{"type": "choice", "name": "a", "choice": false, "confidence": 0.4, "probabilities": []any{
 				map[string]any{"value": false, "probability": 0.5},
 				map[string]any{"value": "false", "probability": 0.5},
@@ -71,8 +71,8 @@ func TestDecisionProtocols(t *testing.T) {
 			assert.JSONEq(t, `{"message":"sample"}`, string(req.Input))
 			assert.Equal(t, []decision.Question{
 				{Name: "a", Type: decision.Binary, Instructions: "Check", Yes: "Matches", No: "Other"},
-				{Name: "z", Type: decision.Choice, Choices: []decision.Option{
-					{Value: "billing", Description: "Billing"}, {Value: "support", Description: "Support"},
+				{Name: "z\\", Type: decision.Choice, Choices: []decision.Option{
+					{Value: "billing", Description: "Billing"}, {Value: "support\"é", Description: "Support"},
 				}},
 			}, req.Questions)
 			return decision.Result{Usage: chat.Usage{Input: 10, Output: 3, Total: 13}, Answers: []decision.Answer{
@@ -80,7 +80,7 @@ func TestDecisionProtocols(t *testing.T) {
 			}}, nil
 		})))
 		recorder := postJSON(t, handler, "/systemone", `{"model":"guard","state":{"message":"sample"},"questions":{
-			"z":{"type":"choice","criteria":{"support":"Support","billing":"Billing"}},
+			"z\\":{"type":"choice","criteria":{"support\"é":"Support","billing":"Billing"}},
 			"a":{"type":"noul","instructions":"Check","criteria":{"true":"Matches","false":"Other"}}
 		}}`, nil)
 		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
@@ -89,8 +89,8 @@ func TestDecisionProtocols(t *testing.T) {
 		assert.Equal(t, map[string]any{"input_tokens": float64(10), "output_tokens": float64(3)}, body["usage"])
 		assert.Equal(t, map[string]any{
 			"a": map[string]any{"type": "noul", "noul": float64(1)},
-			"z": map[string]any{"type": "choice", "choice": "support", "confidence": 0.8,
-				"probabilities": map[string]any{"billing": 0.25, "support": 0.75}},
+			"z\\": map[string]any{"type": "choice", "choice": "support\"é", "confidence": 0.8,
+				"probabilities": map[string]any{"billing": 0.25, "support\"é": 0.75}},
 		}, body["answers"])
 	})
 
