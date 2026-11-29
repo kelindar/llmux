@@ -53,15 +53,16 @@ func (h *Handler) serveDecision(w http.ResponseWriter, r *http.Request, systemOn
 		writeProtocolError(w, protocolChat, err)
 		return
 	}
-	req, err := decodeDecision(body, systemOne)
-	if err != nil {
-		if api := asAPIError(err); systemOne && api.Status == http.StatusUnprocessableEntity {
-			writeJSON(w, api.Status, systemOneValidationError{Detail: []systemOneIssue{{
-				Location: []string{"body", api.Param}, Message: api.Message, Type: "value_error",
-			}}})
-		} else {
-			writeProtocolError(w, protocolChat, err)
-		}
+	req, invalid := decodeDecision(body, systemOne)
+	switch {
+	case invalid == nil:
+	case systemOne && invalid.Param != "body":
+		writeJSON(w, http.StatusUnprocessableEntity, systemOneValidationError{Detail: [1]systemOneIssue{{
+			Location: [2]string{"body", invalid.Param}, Message: invalid.Message, Type: "value_error",
+		}}})
+		return
+	default:
+		writeProtocolError(w, protocolChat, invalid)
 		return
 	}
 	result, err := h.decider.Decide(r.Context(), req)
@@ -102,14 +103,12 @@ func validateDecisionResult(req decision.Request, result decision.Result, system
 		case answer.Refused && systemOne:
 			return fmt.Errorf("decide: System One cannot encode a refusal for question %d", i+1)
 		case answer.Refused:
+		case question.Type == decision.Binary && !validDecisionProbability(answer.Probability):
+			return fmt.Errorf("decide: invalid binary probability for question %d", i+1)
 		case question.Type == decision.Binary:
-			if !validDecisionProbability(answer.Probability) {
-				return fmt.Errorf("decide: invalid binary probability for question %d", i+1)
-			}
+		case !validDecisionProbability(answer.Confidence) || len(answer.Probabilities) != len(question.Choices):
+			return fmt.Errorf("decide: invalid choice answer for question %d", i+1)
 		default:
-			if !validDecisionProbability(answer.Confidence) || len(answer.Probabilities) != len(question.Choices) {
-				return fmt.Errorf("decide: invalid choice answer for question %d", i+1)
-			}
 			var total float64
 			for _, probability := range answer.Probabilities {
 				if !validDecisionProbability(probability) {
@@ -152,13 +151,9 @@ type systemOneQuestion struct {
 	Criteria     map[string]*string `json:"criteria"`
 }
 
-func decodeDecision(body []byte, systemOne bool) (decision.Request, error) {
+func decodeDecision(body []byte, systemOne bool) (decision.Request, *chat.Error) {
 	if systemOne {
-		req, err := decodeSystemOne(body)
-		if api, ok := errors.AsType[*chat.Error](err); ok && api.Param != "body" {
-			api.Status = http.StatusUnprocessableEntity
-		}
-		return req, err
+		return decodeSystemOne(body)
 	}
 	var wire openAIDecisionRequest
 	switch err := json.Unmarshal(body, &wire, json.RejectUnknownMembers(true)); {
@@ -202,7 +197,7 @@ func decodeDecision(body []byte, systemOne bool) (decision.Request, error) {
 	return req, nil
 }
 
-func decodeSystemOne(body []byte) (decision.Request, error) {
+func decodeSystemOne(body []byte) (decision.Request, *chat.Error) {
 	var wire systemOneRequest
 	if err := json.Unmarshal(body, &wire, json.RejectUnknownMembers(true)); err != nil {
 		if _, ok := errors.AsType[*json.SemanticError](err); ok {
@@ -271,7 +266,7 @@ func decodeSystemOne(body []byte) (decision.Request, error) {
 	return req, nil
 }
 
-func newDecisionRequest(model string, input jsontext.Value, count int) (decision.Request, error) {
+func newDecisionRequest(model string, input jsontext.Value, count int) (decision.Request, *chat.Error) {
 	switch {
 	case strings.TrimSpace(model) == "":
 		return decision.Request{}, chat.Invalid("model", "model is required")
@@ -374,13 +369,13 @@ type systemOneAnswer struct {
 }
 
 type systemOneValidationError struct {
-	Detail []systemOneIssue `json:"detail"`
+	Detail [1]systemOneIssue `json:"detail"`
 }
 
 type systemOneIssue struct {
-	Location []string `json:"loc"`
-	Message  string   `json:"msg"`
-	Type     string   `json:"type"`
+	Location [2]string `json:"loc"`
+	Message  string    `json:"msg"`
+	Type     string    `json:"type"`
 }
 
 func encodeOpenAIDecision(req decision.Request, result decision.Result) openAIDecisionResponse {
