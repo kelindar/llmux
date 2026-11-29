@@ -15,6 +15,7 @@ import (
 	"github.com/kelindar/llmux"
 	"github.com/kelindar/llmux/audio"
 	"github.com/kelindar/llmux/chat"
+	"github.com/kelindar/llmux/decision"
 	"github.com/kelindar/llmux/internal/anthropic"
 	completions "github.com/kelindar/llmux/internal/completions"
 	"github.com/kelindar/llmux/internal/execution"
@@ -49,6 +50,34 @@ func TestServe(t *testing.T) {
 			}
 			require.Equal(t, http.StatusOK, recorder.Code)
 			assert.Contains(t, recorder.Body.String(), tc.wantText)
+		})
+	}
+}
+
+func BenchmarkDecisions(b *testing.B) {
+	binary := decision.Answer{Probability: 0.85}
+	choice := decision.Answer{Probabilities: []float64{0.75, 0.25}, Confidence: 0.9}
+	answers := []decision.Answer{binary, choice}
+	handler := llmux.New(nil, llmux.WithDecider(decision.DeciderFunc(func(_ context.Context, req decision.Request) (decision.Result, error) {
+		return decision.Result{Answers: answers[:len(req.Questions)]}, nil
+	})))
+	cases := []struct {
+		name string
+		path string
+		body string
+	}{
+		{"openai/binary", "/decisions", `{"model":"bench","input":"My order is late","questions":[{"name":"check","type":"predicate","instructions":"Is this about shipping?"}]}`},
+		{"openai/mixed", "/decisions", `{"model":"bench","input":"My order is late","questions":[{"name":"check","type":"predicate","instructions":"Is this about shipping?"},{"name":"route","type":"choice","instructions":"Which team should reply?","choices":[{"value":"billing","description":"Billing"},{"value":"shipping","description":"Shipping"}]}]}`},
+		{"systemone/binary", "/systemone", `{"model":"bench","state":"My order is late","questions":{"check":{"type":"noul","instructions":"Is this about shipping?"}}}`},
+		{"systemone/mixed", "/systemone", `{"model":"bench","state":"My order is late","questions":{"check":{"type":"noul","instructions":"Is this about shipping?"},"route":{"type":"choice","instructions":"Which team should reply?","criteria":{"shipping":"Shipping","billing":"Billing"}}}}`},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			body := []byte(tc.body)
+			b.ReportAllocs()
+			for b.Loop() {
+				serve(handler, tc.path, body, "Content-Type: application/json")
+			}
 		})
 	}
 }

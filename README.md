@@ -73,6 +73,8 @@ Paths are exact. Mount under a prefix with `http.StripPrefix` (for example
 | `POST /chat/completions` | OpenAI Chat Completions | Text, media input, text/audio output, client tools, structured output, streaming |
 | `POST /responses` | OpenAI Responses compatibility profile | Documented subset: text/media/tools/reasoning, generated images when requested |
 | `POST /messages` | Anthropic Messages | Text/image/document input, tool use, streaming |
+| `POST /decisions` | OpenAI Decisions | Binary and multiple-choice text evaluation with `WithDecider` |
+| `POST /systemone` | TypeSafe System One | Binary and multiple-choice evaluation of text or JSON with `WithDecider` |
 | `GET /models` | OpenAI models list | `Catalog.List` keys; empty when Catalog is nil |
 | `POST /audio/transcriptions` | OpenAI transcription | Requires `WithTranscriber` |
 | `POST /audio/speech` | OpenAI speech | Requires `WithSpeaker` |
@@ -81,6 +83,49 @@ Paths are exact. Mount under a prefix with `http.StripPrefix` (for example
 
 Unsupported recognized features return protocol errors instead of being
 ignored. Responses is a compatibility subset, not full OpenAI parity.
+
+## Decisions
+
+One `decision.Decider` serves both decision endpoints. Add it to the same
+handler as your chat catalog, or pass a nil catalog for a decisions-only server.
+
+```go
+import (
+	"context"
+
+	"github.com/kelindar/llmux"
+	"github.com/kelindar/llmux/decision"
+)
+
+handler := llmux.New(nil, llmux.WithDecider(decision.DeciderFunc(
+	func(ctx context.Context, req decision.Request) (decision.Result, error) {
+		return evaluate(ctx, req) // Your application supplies the evaluation.
+	},
+)))
+```
+
+With the handler mounted under `/v1`, send either of these JSON bodies:
+
+| Path | Example |
+| --- | --- |
+| `POST /v1/decisions` | `{"model":"support","input":"My order is late","questions":[{"name":"shipping","type":"predicate","instructions":"Is this about shipping?"}]}` |
+| `POST /v1/systemone` | `{"model":"support","state":"My order is late","questions":{"shipping":{"type":"noul","instructions":"Is this about shipping?"}}}` |
+
+Return one answer per request question in the supplied order. For a binary
+question set `Probability`. For a choice set `Probabilities` in choice order
+and provide `Confidence`. The handler validates the distribution and selects
+its highest-probability option. OpenAI preserves the client's order. System One
+sorts question and choice names. Ties go to the first choice in that order.
+A refusal can be returned for an OpenAI question. System One returns an error
+if the decider refuses a question.
+
+This profile accepts up to 400 questions, each with text instructions or, for
+System One, text criteria. Choices require 2–255 options. OpenAI takes a
+plain-text input and supports string and Boolean choice values. System One
+takes a JSON string, object, or array and uses string choice keys. Score,
+media request features, and request compression are outside this profile.
+Anthropic clients use the existing Messages endpoint and can request a typed
+verdict through a tool with a Boolean or enum input schema.
 
 ## Catalog and capabilities
 

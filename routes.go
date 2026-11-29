@@ -14,31 +14,11 @@ import (
 )
 
 func (h *Handler) serveChat(w http.ResponseWriter, r *http.Request) {
-	body, err := h.readBody(w, r, h.limits.MaxRequestBytes)
-	if err != nil {
-		writeProtocolError(w, protocolChat, err)
-		return
-	}
-	parsed, err := completions.ParseRequest(body)
-	if err != nil {
-		writeProtocolError(w, protocolChat, err)
-		return
-	}
-	h.serveParsed(w, r, parsed)
+	h.serveConversation(w, r, protocolChat, completions.ParseRequest)
 }
 
 func (h *Handler) serveResponses(w http.ResponseWriter, r *http.Request) {
-	body, err := h.readBody(w, r, h.limits.MaxRequestBytes)
-	if err != nil {
-		writeProtocolError(w, protocolResponses, err)
-		return
-	}
-	parsed, err := responses.ParseRequest(body)
-	if err != nil {
-		writeProtocolError(w, protocolResponses, err)
-		return
-	}
-	h.serveParsed(w, r, parsed)
+	h.serveConversation(w, r, protocolResponses, responses.ParseRequest)
 }
 
 func (h *Handler) serveMessages(w http.ResponseWriter, r *http.Request) {
@@ -46,15 +26,26 @@ func (h *Handler) serveMessages(w http.ResponseWriter, r *http.Request) {
 		writeProtocolError(w, protocolAnthropic, chat.Invalid("anthropic-version", "anthropic-version header is required"))
 		return
 	}
-	body, err := h.readBody(w, r, h.limits.MaxRequestBytes)
-	if err != nil {
-		writeProtocolError(w, protocolAnthropic, err)
+	h.serveConversation(w, r, protocolAnthropic, anthropic.ParseRequest)
+}
+
+func (h *Handler) serveConversation(w http.ResponseWriter, r *http.Request, p protocol, parse func([]byte) (parsedRequest, error)) {
+	body := h.readProtocolBody(w, r, p)
+	if body == nil {
 		return
 	}
-	parsed, err := anthropic.ParseRequest(body)
+	parsed, err := parse(body)
 	if err != nil {
-		writeProtocolError(w, protocolAnthropic, err)
+		writeProtocolError(w, p, err)
 		return
 	}
 	h.serveParsed(w, r, parsed)
+}
+
+func (h *Handler) readProtocolBody(w http.ResponseWriter, r *http.Request, p protocol) []byte {
+	body, err := h.readBody(w, r, 0)
+	if err != nil {
+		writeProtocolError(w, p, err)
+	}
+	return body
 }

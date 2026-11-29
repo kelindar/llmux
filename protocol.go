@@ -151,7 +151,7 @@ func (h *Handler) serveParsed(w http.ResponseWriter, r *http.Request, parsed par
 		writeProtocolError(w, parsed.Kind, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, body)
+	internalprotocol.WriteJSON(w, http.StatusOK, body)
 }
 
 // turnPrep is the shared post-accept lifecycle state for stream and ordinary paths.
@@ -326,7 +326,7 @@ func (h *Handler) writeReplay(w http.ResponseWriter, parsed parsedRequest, adapt
 		writeProtocolError(w, parsed.Kind, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, body)
+	internalprotocol.WriteJSON(w, http.StatusOK, body)
 }
 
 func (h *Handler) serveStream(

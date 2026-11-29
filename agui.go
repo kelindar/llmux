@@ -24,9 +24,8 @@ func (h *Handler) serveAGUI(w http.ResponseWriter, r *http.Request) {
 		writeProtocolError(w, protocolAGUI, chat.Unsupported("store", "AG-UI requires a Store"))
 		return
 	}
-	body, err := h.readBody(w, r, h.limits.MaxRequestBytes)
-	if err != nil {
-		writeProtocolError(w, protocolAGUI, err)
+	body := h.readProtocolBody(w, r, protocolAGUI)
+	if body == nil {
 		return
 	}
 	parsed, err := agui.ParseRequest(body)
