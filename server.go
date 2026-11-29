@@ -15,6 +15,7 @@ import (
 
 	"github.com/kelindar/llmux/audio"
 	"github.com/kelindar/llmux/chat"
+	"github.com/kelindar/llmux/decision"
 	"github.com/kelindar/llmux/internal/mcp"
 )
 
@@ -34,6 +35,7 @@ type Handler struct {
 	storeDefault bool
 	transcriber  audio.Transcriber
 	speaker      audio.Speaker
+	decider      decision.Decider
 	errorLog     func(context.Context, error)
 }
 
@@ -88,6 +90,9 @@ func WithTranscriber(transcriber audio.Transcriber) Option {
 // WithSpeaker enables POST /audio/speech.
 func WithSpeaker(speaker audio.Speaker) Option { return func(h *Handler) { h.speaker = speaker } }
 
+// WithDecider enables POST /decisions and POST /systemone.
+func WithDecider(decider decision.Decider) Option { return func(h *Handler) { h.decider = decider } }
+
 // WithErrorLog lets an application observe operational failures without
 // exposing raw backend or prompt data to clients. The hook is not called for
 // ordinary client validation errors.
@@ -130,6 +135,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		default:
 			writeProtocolError(w, protocolAnthropic, methodError(r.Method))
 		}
+	case "/decisions", "/systemone":
+		h.serveDecision(w, r, r.URL.Path == "/systemone")
 	case "/audio/transcriptions":
 		switch r.Method {
 		case http.MethodPost:
