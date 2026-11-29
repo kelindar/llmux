@@ -224,42 +224,43 @@ func decodeSystemOne(body []byte) (decision.Request, *chat.Error) {
 		}
 		q := wire.Questions[name]
 		question := decision.Question{Name: name, Instructions: q.Instructions}
-		hasCriteria := false
 		switch q.Type {
 		case "noul":
 			question.Type = decision.Binary
-			for key, value := range q.Criteria {
-				switch {
-				case value == nil:
-					return decision.Request{}, questionError(i, "noul criteria must be strings")
-				case key == "true":
-					question.Yes = *value
-				case key == "false":
-					question.No = *value
-				default:
-					return decision.Request{}, questionError(i, "noul criteria must use true and false keys")
-				}
-				hasCriteria = hasCriteria || strings.TrimSpace(*value) != ""
-			}
 		case "choice":
 			if !validDecisionChoiceCount(len(q.Criteria)) {
 				return decision.Request{}, questionError(i, "choice requires 2 to 255 options")
 			}
 			question.Type = decision.Choice
 			question.Choices = make([]decision.Option, 0, len(q.Criteria))
-			for _, key := range slices.Sorted(maps.Keys(q.Criteria)) {
-				value := q.Criteria[key]
-				if strings.TrimSpace(key) == "" || value == nil {
-					return decision.Request{}, questionError(i, "choice criteria require nonblank names and string descriptions")
-				}
-				question.Choices = append(question.Choices, decision.Option{Value: key, Description: *value})
-				hasCriteria = hasCriteria || strings.TrimSpace(*value) != ""
-			}
 		default:
 			return decision.Request{}, questionError(i, "type must be noul or choice")
 		}
-		if !hasCriteria && strings.TrimSpace(q.Instructions) == "" {
+		hasContext := strings.TrimSpace(q.Instructions) != ""
+		for key, value := range q.Criteria {
+			switch {
+			case question.Type == decision.Choice && (value == nil || strings.TrimSpace(key) == ""):
+				return decision.Request{}, questionError(i, "choice criteria require nonblank names and string descriptions")
+			case question.Type == decision.Choice:
+				question.Choices = append(question.Choices, decision.Option{Value: key, Description: *value})
+			case value == nil:
+				return decision.Request{}, questionError(i, "noul criteria must be strings")
+			case key == "true":
+				question.Yes = *value
+			case key == "false":
+				question.No = *value
+			default:
+				return decision.Request{}, questionError(i, "noul criteria must use true and false keys")
+			}
+			hasContext = hasContext || strings.TrimSpace(*value) != ""
+		}
+		if !hasContext {
 			return decision.Request{}, questionError(i, "instructions or criteria are required")
+		}
+		if question.Type == decision.Choice {
+			slices.SortFunc(question.Choices, func(a, b decision.Option) int {
+				return strings.Compare(a.Value.(string), b.Value.(string))
+			})
 		}
 		req.Questions = append(req.Questions, question)
 	}
@@ -317,10 +318,10 @@ func validateDecisionState(state jsontext.Value) error {
 	}
 }
 
-type openAIDecisionResponse struct {
-	Model   string              `json:"model"`
-	Answers []openAIAnswer      `json:"answers"`
-	Usage   openAIDecisionUsage `json:"usage"`
+type decisionResponse[Answers, Usage any] struct {
+	Model   string  `json:"model"`
+	Answers Answers `json:"answers"`
+	Usage   Usage   `json:"usage"`
 }
 
 type openAIAnswer struct {
@@ -354,12 +355,6 @@ type openAIDecisionUsage struct {
 	} `json:"output_tokens_details"`
 }
 
-type systemOneResponse struct {
-	Model   string                     `json:"model"`
-	Answers map[string]systemOneAnswer `json:"answers"`
-	Usage   decisionUsage              `json:"usage"`
-}
-
 type systemOneAnswer struct {
 	Type          string             `json:"type"`
 	Noul          *float64           `json:"noul,omitzero"`
@@ -378,9 +373,9 @@ type systemOneIssue struct {
 	Type     string    `json:"type"`
 }
 
-func encodeOpenAIDecision(req decision.Request, result decision.Result) openAIDecisionResponse {
+func encodeOpenAIDecision(req decision.Request, result decision.Result) decisionResponse[[]openAIAnswer, openAIDecisionUsage] {
 	usage := result.Usage
-	response := openAIDecisionResponse{Model: result.Model, Answers: make([]openAIAnswer, len(result.Answers))}
+	response := decisionResponse[[]openAIAnswer, openAIDecisionUsage]{Model: result.Model, Answers: make([]openAIAnswer, len(result.Answers))}
 	response.Usage.decisionUsage = decisionUsage{Input: usage.Input, Output: usage.Output}
 	response.Usage.Total = cmp.Or(usage.Total, usage.Input+usage.Output)
 	response.Usage.InputDetails.Cached = usage.Cached
@@ -408,8 +403,8 @@ func encodeOpenAIDecision(req decision.Request, result decision.Result) openAIDe
 	return response
 }
 
-func encodeSystemOne(req decision.Request, result decision.Result) systemOneResponse {
-	response := systemOneResponse{
+func encodeSystemOne(req decision.Request, result decision.Result) decisionResponse[map[string]systemOneAnswer, decisionUsage] {
+	response := decisionResponse[map[string]systemOneAnswer, decisionUsage]{
 		Model: result.Model, Answers: make(map[string]systemOneAnswer, len(result.Answers)),
 		Usage: decisionUsage{Input: result.Usage.Input, Output: result.Usage.Output},
 	}
@@ -432,11 +427,5 @@ func encodeSystemOne(req decision.Request, result decision.Result) systemOneResp
 }
 
 func winningChoice(probabilities []float64) int {
-	winner := 0
-	for i := 1; i < len(probabilities); i++ {
-		if probabilities[i] > probabilities[winner] {
-			winner = i
-		}
-	}
-	return winner
+	return slices.Index(probabilities, slices.Max(probabilities))
 }
