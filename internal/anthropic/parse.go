@@ -42,7 +42,7 @@ type requestDecoder struct {
 // of body after this function returns.
 func ParseRequest(data []byte) (parsedRequest, error) {
 	if err := wire.ValidateObject(data); err != nil {
-		return parsedRequest{}, fmtError("body", "request body must be valid JSON", err)
+		return parsedRequest{}, wire.Error("body", "request body must be valid JSON", err)
 	}
 
 	var decoder requestDecoder
@@ -50,7 +50,7 @@ func ParseRequest(data []byte) (parsedRequest, error) {
 		if _, ok := err.(*chat.Error); ok {
 			return parsedRequest{}, err
 		}
-		return parsedRequest{}, fmtError("body", "request body must be valid JSON", err)
+		return parsedRequest{}, wire.Error("body", "request body must be valid JSON", err)
 	}
 	return decoder.parse()
 }
@@ -630,7 +630,7 @@ func parseAnthropicImage(value field) (chat.Media, error) {
 		}
 		data, err := base64.StdEncoding.DecodeString(encoded)
 		if err != nil {
-			return chat.Media{}, fmtError("messages.content.source.data", "must be valid base64", err)
+			return chat.Media{}, wire.Error("messages.content.source.data", "must be valid base64", err)
 		}
 		if !strings.HasPrefix(mime, "image/") {
 			return chat.Media{}, chat.Invalid("messages.content.source.media_type", "Anthropic image media_type must be an image MIME type")
@@ -678,7 +678,7 @@ func parseAnthropicDocument(value field) (chat.Media, error) {
 		}
 		data, err := base64.StdEncoding.DecodeString(encoded)
 		if err != nil {
-			return chat.Media{}, fmtError("messages.content.source.data", "must be valid base64", err)
+			return chat.Media{}, wire.Error("messages.content.source.data", "must be valid base64", err)
 		}
 		return chat.InlineMedia(mime, data), nil
 	case "url":
@@ -927,13 +927,13 @@ func parseMetadata(value field) (map[string]string, error) {
 		return nil, nil
 	}
 	if value.Type != jsonparser.Object {
-		return nil, fmtError("metadata", "metadata must be an object of strings", wire.ErrType)
+		return nil, wire.Error("metadata", "metadata must be an object of strings", wire.ErrType)
 	}
 	metadata := make(map[string]string)
 	err := jsonparser.ObjectEach(value.Raw, func(key, raw []byte, typ jsonparser.ValueType, _ int) error {
 		decoded, err := wire.String(raw, typ)
 		if err != nil {
-			return fmtError("metadata", "metadata must be an object of strings", err)
+			return wire.Error("metadata", "metadata must be an object of strings", err)
 		}
 		metadata[string(key)] = decoded
 		return nil
@@ -942,7 +942,7 @@ func parseMetadata(value field) (map[string]string, error) {
 		if _, ok := err.(*chat.Error); ok {
 			return nil, err
 		}
-		return nil, fmtError("metadata", "metadata must be an object of strings", err)
+		return nil, wire.Error("metadata", "metadata must be an object of strings", err)
 	}
 	return metadata, nil
 }

@@ -8,7 +8,6 @@ import (
 
 	"github.com/kelindar/llmux/chat"
 	internalprotocol "github.com/kelindar/llmux/internal/protocol"
-	"github.com/kelindar/llmux/internal/wire"
 	"github.com/rs/xid"
 )
 
@@ -21,9 +20,6 @@ const protocolAnthropic = internalprotocol.Anthropic
 
 func newID() string { return xid.New().String() }
 
-func fmtError(param, message string, err error) *chat.Error {
-	return wire.Error(param, message, err)
-}
 func validRole(role chat.Role) bool { return chat.ValidRole(role) }
 
 type sseWriter struct {

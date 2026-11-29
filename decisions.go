@@ -22,6 +22,8 @@ import (
 
 	"github.com/kelindar/llmux/chat"
 	"github.com/kelindar/llmux/decision"
+	internalprotocol "github.com/kelindar/llmux/internal/protocol"
+	internalwire "github.com/kelindar/llmux/internal/wire"
 )
 
 func (h *Handler) serveDecision(w http.ResponseWriter, r *http.Request, systemOne bool) {
@@ -48,17 +50,16 @@ func (h *Handler) serveDecision(w http.ResponseWriter, r *http.Request, systemOn
 		})
 		return
 	}
-	body, err := h.readBody(w, r, h.limits.MaxRequestBytes)
-	if err != nil {
-		writeProtocolError(w, protocolChat, err)
+	body := h.readProtocolBody(w, r, protocolChat)
+	if body == nil {
 		return
 	}
 	req, invalid := decodeDecision(body, systemOne)
 	switch {
 	case invalid == nil:
 	case systemOne && invalid.Param != "body":
-		writeJSON(w, http.StatusUnprocessableEntity, systemOneValidationError{Detail: [1]systemOneIssue{{
-			Location: [2]string{"body", invalid.Param}, Message: invalid.Message, Type: "value_error",
+		internalprotocol.WriteJSON(w, http.StatusUnprocessableEntity, map[string][]map[string]any{"detail": {{
+			"loc": [2]string{"body", invalid.Param}, "msg": invalid.Message, "type": "value_error",
 		}}})
 		return
 	default:
@@ -67,157 +68,88 @@ func (h *Handler) serveDecision(w http.ResponseWriter, r *http.Request, systemOn
 	}
 	result, err := h.decider.Decide(r.Context(), req)
 	if err == nil {
-		err = validateDecisionResult(req, result, systemOne)
-	}
-	if err != nil {
-		h.logError(r.Context(), err)
-		writeProtocolError(w, protocolChat, err)
-		return
-	}
-	result.Model = cmp.Or(result.Model, req.Model)
-	if systemOne {
-		writeJSON(w, http.StatusOK, encodeSystemOne(req, result))
-		return
-	}
-	writeJSON(w, http.StatusOK, encodeOpenAIDecision(req, result))
-}
-
-func validateDecisionResult(req decision.Request, result decision.Result, systemOne bool) error {
-	switch {
-	case result.Model != "" && (strings.TrimSpace(result.Model) == "" || !utf8.ValidString(result.Model)):
-		return errors.New("decide: invalid model name")
-	case len(result.Answers) != len(req.Questions):
-		return fmt.Errorf("decide: got %d answers for %d questions", len(result.Answers), len(req.Questions))
-	}
-	u := result.Usage
-	switch err := (chat.Outcome{Usage: &u}).Validate(); {
-	case err != nil:
-		return fmt.Errorf("decide: %w", err)
-	case !systemOne && (max(u.Input, u.Output, u.Total, u.Cached, u.Reasoning) > math.MaxInt32 ||
-		(u.Total == 0 && int64(u.Input)+int64(u.Output) > math.MaxInt32)):
-		return errors.New("decide: usage exceeds OpenAI's token count range")
-	}
-	for i, answer := range result.Answers {
-		question := req.Questions[i]
-		switch {
-		case answer.Refused && systemOne:
-			return fmt.Errorf("decide: System One cannot encode a refusal for question %d", i+1)
-		case answer.Refused:
-		case question.Type == decision.Binary && !validDecisionProbability(answer.Probability):
-			return fmt.Errorf("decide: invalid binary probability for question %d", i+1)
-		case question.Type == decision.Binary:
-		case !validDecisionProbability(answer.Confidence) || len(answer.Probabilities) != len(question.Choices):
-			return fmt.Errorf("decide: invalid choice answer for question %d", i+1)
-		default:
-			var total float64
-			for _, probability := range answer.Probabilities {
-				if !validDecisionProbability(probability) {
-					return fmt.Errorf("decide: invalid choice probability for question %d", i+1)
-				}
-				total += probability
-			}
-			if math.Abs(total-1) > 1e-6 {
-				return fmt.Errorf("decide: probabilities for question %d sum to %g", i+1, total)
-			}
+		var response map[string]any
+		response, err = encodeDecision(req, result, systemOne)
+		if err == nil {
+			internalprotocol.WriteJSON(w, http.StatusOK, response)
+			return
 		}
 	}
-	return nil
-}
-
-func validDecisionProbability(probability float64) bool { return probability >= 0 && probability <= 1 }
-
-type openAIDecisionRequest struct {
-	Model     string           `json:"model"`
-	Input     jsontext.Value   `json:"input"`
-	Questions []openAIQuestion `json:"questions"`
-}
-
-type openAIQuestion struct {
-	Name         string            `json:"name"`
-	Type         string            `json:"type"`
-	Instructions string            `json:"instructions"`
-	Choices      []decision.Option `json:"choices"`
-}
-
-type systemOneRequest struct {
-	Model     string                       `json:"model"`
-	State     jsontext.Value               `json:"state"`
-	Questions map[string]systemOneQuestion `json:"questions"`
-}
-
-type systemOneQuestion struct {
-	Type         string             `json:"type"`
-	Instructions string             `json:"instructions"`
-	Criteria     map[string]*string `json:"criteria"`
+	h.logError(r.Context(), err)
+	writeProtocolError(w, protocolChat, err)
 }
 
 func decodeDecision(body []byte, systemOne bool) (decision.Request, *chat.Error) {
 	if systemOne {
 		return decodeSystemOne(body)
 	}
-	var wire openAIDecisionRequest
-	switch err := json.Unmarshal(body, &wire, json.RejectUnknownMembers(true)); {
+	var req decision.Request
+	switch err := json.Unmarshal(body, &req, json.RejectUnknownMembers(true)); {
 	case err != nil:
-		return decision.Request{}, fmtError("body", "invalid OpenAI Decisions request", err)
-	case wire.Input.Kind() != '"':
+		return decision.Request{}, internalwire.Error("body", "invalid OpenAI Decisions request", err)
+	case req.Input.Kind() != '"':
 		return decision.Request{}, chat.Invalid("input", "input must be a JSON string")
 	}
-	req, err := newDecisionRequest(wire.Model, wire.Input, len(wire.Questions))
-	if err != nil {
+	if err := validateDecisionRequest(req.Model, len(req.Questions)); err != nil {
 		return decision.Request{}, err
 	}
-	names := make(map[string]struct{}, len(wire.Questions))
-	for i, q := range wire.Questions {
-		if strings.TrimSpace(q.Instructions) == "" {
+	names := make(map[string]struct{}, len(req.Questions))
+	for i := range req.Questions {
+		q := &req.Questions[i]
+		switch _, exists := names[q.Name]; {
+		case strings.TrimSpace(q.Instructions) == "":
 			return decision.Request{}, questionError(i, "instructions are required")
-		}
-		if q.Name != "" {
-			if _, exists := names[q.Name]; exists {
-				return decision.Request{}, questionError(i, "names must be unique")
-			}
+		case exists:
+			return decision.Request{}, questionError(i, "names must be unique")
+		case q.Name != "":
 			names[q.Name] = struct{}{}
 		}
-		question := decision.Question{Name: q.Name, Instructions: q.Instructions}
 		switch q.Type {
 		case "predicate":
 			if q.Choices != nil {
 				return decision.Request{}, questionError(i, "predicate questions cannot have choices")
 			}
-			question.Type = decision.Binary
-		case "choice":
+			q.Type = decision.Binary
+		case decision.Choice:
 			if err := validateDecisionChoices(q.Choices); err != nil {
 				return decision.Request{}, questionError(i, err.Error())
 			}
-			question.Type, question.Choices = decision.Choice, q.Choices
 		default:
 			return decision.Request{}, questionError(i, "type must be predicate or choice")
 		}
-		req.Questions = append(req.Questions, question)
 	}
 	return req, nil
 }
 
 func decodeSystemOne(body []byte) (decision.Request, *chat.Error) {
-	var wire systemOneRequest
+	var wire struct {
+		Model     string         `json:"model"`
+		State     jsontext.Value `json:"state"`
+		Questions map[string]struct {
+			Type         string             `json:"type"`
+			Instructions string             `json:"instructions"`
+			Criteria     map[string]*string `json:"criteria"`
+		} `json:"questions"`
+	}
 	if err := json.Unmarshal(body, &wire, json.RejectUnknownMembers(true)); err != nil {
 		if _, ok := errors.AsType[*json.SemanticError](err); ok {
-			return decision.Request{}, fmtError("request", "invalid System One request fields", err)
+			return decision.Request{}, internalwire.Error("request", "invalid System One request fields", err)
 		}
-		return decision.Request{}, fmtError("body", "invalid System One JSON", err)
+		return decision.Request{}, internalwire.Error("body", "invalid System One JSON", err)
 	}
 	switch wire.State.Kind() {
 	case '"':
 	case '[', '{':
 		if err := validateDecisionState(wire.State); err != nil {
-			return decision.Request{}, fmtError("body", err.Error(), err)
+			return decision.Request{}, internalwire.Error("body", err.Error(), err)
 		}
 	default:
 		return decision.Request{}, chat.Invalid("state", "state must be a JSON string, object, or array")
 	}
-	req, err := newDecisionRequest(wire.Model, wire.State, len(wire.Questions))
-	if err != nil {
+	if err := validateDecisionRequest(wire.Model, len(wire.Questions)); err != nil {
 		return decision.Request{}, err
 	}
+	req := decision.Request{Model: wire.Model, Input: wire.State, Questions: make([]decision.Question, 0, len(wire.Questions))}
 	for i, name := range slices.Sorted(maps.Keys(wire.Questions)) {
 		if strings.TrimSpace(name) == "" {
 			return decision.Request{}, questionError(i, "a nonblank question name is required")
@@ -267,14 +199,14 @@ func decodeSystemOne(body []byte) (decision.Request, *chat.Error) {
 	return req, nil
 }
 
-func newDecisionRequest(model string, input jsontext.Value, count int) (decision.Request, *chat.Error) {
+func validateDecisionRequest(model string, count int) *chat.Error {
 	switch {
 	case strings.TrimSpace(model) == "":
-		return decision.Request{}, chat.Invalid("model", "model is required")
+		return chat.Invalid("model", "model is required")
 	case count < 1 || count > 400:
-		return decision.Request{}, chat.Invalid("questions", "1 to 400 questions are required")
+		return chat.Invalid("questions", "1 to 400 questions are required")
 	}
-	return decision.Request{Model: model, Input: input, Questions: make([]decision.Question, 0, count)}, nil
+	return nil
 }
 
 func questionError(index int, message string) *chat.Error {
@@ -318,114 +250,95 @@ func validateDecisionState(state jsontext.Value) error {
 	}
 }
 
-type decisionResponse[Answers, Usage any] struct {
-	Model   string  `json:"model"`
-	Answers Answers `json:"answers"`
-	Usage   Usage   `json:"usage"`
-}
+func encodeDecision(req decision.Request, result decision.Result, systemOne bool) (map[string]any, error) {
+	u := result.Usage
+	switch {
+	case result.Model != "" && (strings.TrimSpace(result.Model) == "" || !utf8.ValidString(result.Model)):
+		return nil, errors.New("decide: invalid model name")
+	case len(result.Answers) != len(req.Questions):
+		return nil, fmt.Errorf("decide: got %d answers for %d questions", len(result.Answers), len(req.Questions))
+	}
+	total := cmp.Or(int64(u.Total), int64(u.Input)+int64(u.Output))
+	switch err := (chat.Outcome{Usage: &u}).Validate(); {
+	case err != nil:
+		return nil, fmt.Errorf("decide: %w", err)
+	case !systemOne && max(int64(max(u.Input, u.Output, u.Cached, u.Reasoning)), total) > math.MaxInt32:
+		return nil, errors.New("decide: usage exceeds OpenAI's token count range")
+	}
 
-type openAIAnswer struct {
-	Type          string              `json:"type"`
-	Name          *string             `json:"name"`
-	Probability   *float64            `json:"probability,omitzero"`
-	Choice        any                 `json:"choice,omitzero"`
-	Probabilities []openAIProbability `json:"probabilities,omitempty"`
-	Confidence    *float64            `json:"confidence,omitzero"`
-}
-
-type openAIProbability struct {
-	Value       any     `json:"value"`
-	Probability float64 `json:"probability"`
-}
-
-type decisionUsage struct {
-	Input  int `json:"input_tokens"`
-	Output int `json:"output_tokens"`
-}
-
-type openAIDecisionUsage struct {
-	decisionUsage `json:",inline"`
-	Total         int `json:"total_tokens"`
-	InputDetails  struct {
-		Cached     int `json:"cached_tokens"`
-		CacheWrite int `json:"cache_write_tokens"`
-	} `json:"input_tokens_details"`
-	OutputDetails struct {
-		Reasoning int `json:"reasoning_tokens"`
-	} `json:"output_tokens_details"`
-}
-
-type systemOneAnswer struct {
-	Type          string             `json:"type"`
-	Noul          *float64           `json:"noul,omitzero"`
-	Choice        string             `json:"choice,omitempty"`
-	Probabilities map[string]float64 `json:"probabilities,omitempty"`
-	Confidence    *float64           `json:"confidence,omitzero"`
-}
-
-type systemOneValidationError struct {
-	Detail [1]systemOneIssue `json:"detail"`
-}
-
-type systemOneIssue struct {
-	Location [2]string `json:"loc"`
-	Message  string    `json:"msg"`
-	Type     string    `json:"type"`
-}
-
-func encodeOpenAIDecision(req decision.Request, result decision.Result) decisionResponse[[]openAIAnswer, openAIDecisionUsage] {
-	usage := result.Usage
-	response := decisionResponse[[]openAIAnswer, openAIDecisionUsage]{Model: result.Model, Answers: make([]openAIAnswer, len(result.Answers))}
-	response.Usage.decisionUsage = decisionUsage{Input: usage.Input, Output: usage.Output}
-	response.Usage.Total = cmp.Or(usage.Total, usage.Input+usage.Output)
-	response.Usage.InputDetails.Cached = usage.Cached
-	response.Usage.OutputDetails.Reasoning = usage.Reasoning
-	for i := range result.Answers {
-		question, answer := &req.Questions[i], &result.Answers[i]
-		wire := &response.Answers[i]
-		if question.Name != "" {
-			wire.Name = &question.Name
+	named := make(map[string]map[string]any)
+	ordered := make([]map[string]any, 0, len(req.Questions))
+	for i, q := range req.Questions {
+		answer, err := encodeDecisionAnswer(q, result.Answers[i], systemOne)
+		if err != nil {
+			return nil, fmt.Errorf("decide: question %d: %w", i+1, err)
 		}
-		switch {
-		case answer.Refused:
-			wire.Type = "refusal"
-		case question.Type == decision.Binary:
-			wire.Type, wire.Probability = "predicate", &answer.Probability
-		default:
-			wire.Type, wire.Confidence = "choice", &answer.Confidence
-			wire.Probabilities = make([]openAIProbability, len(question.Choices))
-			for j, option := range question.Choices {
-				wire.Probabilities[j] = openAIProbability{Value: option.Value, Probability: answer.Probabilities[j]}
+		if systemOne {
+			named[q.Name] = answer
+		} else {
+			answer["name"] = nil
+			if q.Name != "" {
+				answer["name"] = q.Name
 			}
-			wire.Choice = question.Choices[winningChoice(answer.Probabilities)].Value
+			ordered = append(ordered, answer)
 		}
 	}
-	return response
+	model := cmp.Or(result.Model, req.Model)
+	if systemOne {
+		usage := jsontext.Value(fmt.Appendf(nil, `{"input_tokens":%d,"output_tokens":%d}`, u.Input, u.Output))
+		return map[string]any{"model": model, "usage": usage, "answers": named}, nil
+	}
+	usage := jsontext.Value(fmt.Appendf(nil, `{"input_tokens":%d,"output_tokens":%d,"total_tokens":%d,`+
+		`"input_tokens_details":{"cached_tokens":%d,"cache_write_tokens":0},"output_tokens_details":{"reasoning_tokens":%d}}`,
+		u.Input, u.Output, total, u.Cached, u.Reasoning))
+	return map[string]any{"model": model, "usage": usage, "answers": ordered}, nil
 }
 
-func encodeSystemOne(req decision.Request, result decision.Result) decisionResponse[map[string]systemOneAnswer, decisionUsage] {
-	response := decisionResponse[map[string]systemOneAnswer, decisionUsage]{
-		Model: result.Model, Answers: make(map[string]systemOneAnswer, len(result.Answers)),
-		Usage: decisionUsage{Input: result.Usage.Input, Output: result.Usage.Output},
+func encodeDecisionAnswer(q decision.Question, a decision.Answer, systemOne bool) (map[string]any, error) {
+	switch {
+	case a.Refused && systemOne:
+		return nil, errors.New("System One cannot encode a refusal")
+	case a.Refused:
+		return map[string]any{"type": "refusal"}, nil
+	case q.Type == decision.Binary && !validDecisionProbability(a.Probability):
+		return nil, errors.New("invalid binary probability")
+	case q.Type == decision.Binary && systemOne:
+		return map[string]any{"type": "noul", "noul": a.Probability}, nil
+	case q.Type == decision.Binary:
+		return map[string]any{"type": "predicate", "probability": a.Probability}, nil
+	case !validDecisionProbability(a.Confidence) || len(a.Probabilities) != len(q.Choices):
+		return nil, errors.New("invalid choice answer")
 	}
-	for i := range result.Answers {
-		question, answer := req.Questions[i], &result.Answers[i]
-		if question.Type == decision.Binary {
-			response.Answers[question.Name] = systemOneAnswer{Type: "noul", Noul: &answer.Probability}
-			continue
+	var sum float64
+	for _, p := range a.Probabilities {
+		if !validDecisionProbability(p) {
+			return nil, errors.New("invalid choice probability")
 		}
-		probabilities := make(map[string]float64, len(question.Choices))
-		for j, option := range question.Choices {
-			probabilities[option.Value.(string)] = answer.Probabilities[j]
-		}
-		response.Answers[question.Name] = systemOneAnswer{
-			Type: "choice", Confidence: &answer.Confidence, Probabilities: probabilities,
-			Choice: question.Choices[winningChoice(answer.Probabilities)].Value.(string),
-		}
+		sum += p
 	}
-	return response
+	if math.Abs(sum-1) > 1e-6 {
+		return nil, fmt.Errorf("probabilities sum to %g", sum)
+	}
+	winner := slices.Index(a.Probabilities, slices.Max(a.Probabilities))
+	answer := map[string]any{"type": "choice", "confidence": a.Confidence, "choice": q.Choices[winner].Value}
+	if systemOne {
+		probabilities := make(map[string]float64, len(q.Choices))
+		for i, option := range q.Choices {
+			probabilities[option.Value.(string)] = a.Probabilities[i]
+		}
+		answer["probabilities"] = probabilities
+	} else {
+		type probability struct {
+			Value       any     `json:"value"`
+			Probability float64 `json:"probability"`
+		}
+		probabilities := make([]probability, len(q.Choices))
+		for i, option := range q.Choices {
+			probabilities[i] = probability{option.Value, a.Probabilities[i]}
+		}
+		answer["probabilities"] = probabilities
+	}
+	return answer, nil
 }
 
-func winningChoice(probabilities []float64) int {
-	return slices.Index(probabilities, slices.Max(probabilities))
-}
+func validDecisionProbability(p float64) bool { return p >= 0 && p <= 1 }

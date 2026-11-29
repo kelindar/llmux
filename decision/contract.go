@@ -32,9 +32,9 @@ func (f DeciderFunc) Decide(ctx context.Context, req Request) (Result, error) {
 // object, or array. Questions follow request order for OpenAI and name order
 // for System One. Treat the request as read-only.
 type Request struct {
-	Model     string
-	Input     jsontext.Value
-	Questions []Question
+	Model     string         `json:"model"`
+	Input     jsontext.Value `json:"input"`
+	Questions []Question     `json:"questions"`
 }
 
 // Kind specifies how a question is answered.
@@ -47,12 +47,11 @@ const (
 
 // Question is a predicate or an ordered list of choices.
 type Question struct {
-	Name         string // Empty for an unnamed OpenAI question.
-	Type         Kind
-	Instructions string
-	Yes          string // Optional explanation of a positive binary answer.
-	No           string // Optional explanation of a negative binary answer.
-	Choices      []Option
+	Name         string   `json:"name,omitempty"`
+	Type         Kind     `json:"type"`
+	Instructions string   `json:"instructions"`
+	Choices      []Option `json:"choices,omitempty"`
+	Yes, No      string   `json:"-"` // Optional descriptions of the binary outcomes.
 }
 
 // Option is one possible choice. Value is a string or an OpenAI boolean.

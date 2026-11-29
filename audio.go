@@ -18,6 +18,7 @@ import (
 	"github.com/buger/jsonparser"
 	"github.com/kelindar/llmux/audio"
 	"github.com/kelindar/llmux/chat"
+	internalprotocol "github.com/kelindar/llmux/internal/protocol"
 	internalwire "github.com/kelindar/llmux/internal/wire"
 )
 
@@ -118,9 +119,9 @@ func (h *Handler) serveTranscription(w http.ResponseWriter, r *http.Request) {
 			"text":     result.Text,
 			"segments": result.Segments,
 		}
-		writeJSON(w, http.StatusOK, body)
+		internalprotocol.WriteJSON(w, http.StatusOK, body)
 	default:
-		writeJSON(w, http.StatusOK, map[string]string{"text": result.Text})
+		internalprotocol.WriteJSON(w, http.StatusOK, map[string]string{"text": result.Text})
 	}
 }
 
@@ -160,7 +161,7 @@ func parseFormFloat(r *http.Request, key string) (*float64, error) {
 	}
 	parsed, err := strconv.ParseFloat(value, 64)
 	if err != nil {
-		return nil, fmtError(key, "must be a number", err)
+		return nil, internalwire.Error(key, "must be a number", err)
 	}
 	return &parsed, nil
 }
@@ -170,9 +171,8 @@ func (h *Handler) serveSpeech(w http.ResponseWriter, r *http.Request) {
 		writeProtocolError(w, protocolChat, &chat.Error{Status: http.StatusNotFound, Type: "invalid_request_error", Code: "not_found", Message: "speech generation is not configured"})
 		return
 	}
-	body, err := h.readBody(w, r, h.limits.MaxRequestBytes)
-	if err != nil {
-		writeProtocolError(w, protocolChat, err)
+	body := h.readProtocolBody(w, r, protocolChat)
+	if body == nil {
 		return
 	}
 	request, err := parseSpeechRequest(body)
@@ -257,14 +257,14 @@ func (d *speechDecoder) field(key, raw []byte, typ jsonparser.ValueType, _ int) 
 
 func parseSpeechRequest(data []byte) (audio.SpeechRequest, error) {
 	if err := internalwire.ValidateObject(data); err != nil {
-		return audio.SpeechRequest{}, fmtError("body", "request body must be valid JSON", err)
+		return audio.SpeechRequest{}, internalwire.Error("body", "request body must be valid JSON", err)
 	}
 	var decoder speechDecoder
 	if err := jsonparser.ObjectEach(data, decoder.field); err != nil {
 		if _, ok := err.(*chat.Error); ok {
 			return audio.SpeechRequest{}, err
 		}
-		return audio.SpeechRequest{}, fmtError("body", "request body must be valid JSON", err)
+		return audio.SpeechRequest{}, internalwire.Error("body", "request body must be valid JSON", err)
 	}
 	model, err := speechRequiredString(decoder.model, "model")
 	if err != nil {

@@ -6,7 +6,6 @@ package llmux
 import (
 	"cmp"
 	"context"
-	json "encoding/json/v2"
 	"errors"
 	"io"
 	"net/http"
@@ -17,6 +16,8 @@ import (
 	"github.com/kelindar/llmux/chat"
 	"github.com/kelindar/llmux/decision"
 	"github.com/kelindar/llmux/internal/mcp"
+	internalprotocol "github.com/kelindar/llmux/internal/protocol"
+	internalwire "github.com/kelindar/llmux/internal/wire"
 )
 
 // Option configures Handler. Options are applied once by New.
@@ -203,7 +204,7 @@ func (h *Handler) serveModels(w http.ResponseWriter, r *http.Request) {
 			"owned_by": info.OwnedBy,
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
+	internalprotocol.WriteJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
 }
 
 // projectCatalog fetches the caller-visible catalog for one request. A nil
@@ -217,9 +218,7 @@ func (h *Handler) projectCatalog(ctx context.Context) (map[string]chat.Info, err
 }
 
 func (h *Handler) readBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, error) {
-	if limit <= 0 {
-		limit = h.limits.MaxRequestBytes
-	}
+	limit = cmp.Or(max(0, limit), h.limits.MaxRequestBytes)
 	data, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
 	if err != nil {
 		return nil, &chat.Error{Status: http.StatusBadRequest, Type: "invalid_request_error", Code: "body_read_failed", Message: "could not read request body", Err: err}
@@ -228,10 +227,6 @@ func (h *Handler) readBody(w http.ResponseWriter, r *http.Request, limit int64) 
 		return nil, &chat.Error{Status: http.StatusRequestEntityTooLarge, Type: "invalid_request_error", Code: "request_too_large", Message: "request body exceeds the configured limit"}
 	}
 	return data, nil
-}
-
-func fmtError(param, message string, err error) *chat.Error {
-	return &chat.Error{Status: http.StatusBadRequest, Type: "invalid_request_error", Code: "invalid_request", Param: param, Message: message, Err: err}
 }
 
 func (h *Handler) resolve(ctx context.Context, target string) (chat.Agent, chat.Info, error) {
@@ -318,7 +313,7 @@ func (h *Handler) resolveItemMedia(ctx context.Context, item *chat.Item, count *
 		}
 		(*count)++
 		if *count > h.limits.MaxAssets {
-			return fmtError("input", "too many media assets", nil)
+			return internalwire.Error("input", "too many media assets", nil)
 		}
 		media, err := h.assets(ctx, *part.Media, h.limits.MaxMediaBytes)
 		if err != nil {
@@ -479,14 +474,4 @@ func requiresImageGeneration(event chat.Event) bool {
 		event.Item.Type == chat.ItemMedia &&
 		len(event.Item.Content) == 1 &&
 		event.Item.Content[0].Type == chat.PartImage
-}
-
-func writeJSON(w http.ResponseWriter, status int, value any) {
-	data, err := json.Marshal(value)
-	if err != nil {
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_, _ = w.Write(append(data, '\n'))
 }

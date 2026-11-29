@@ -47,7 +47,7 @@ type requestDecoder struct {
 // of body after this function returns.
 func ParseRequest(data []byte) (parsedRequest, error) {
 	if err := wire.ValidateObject(data); err != nil {
-		return parsedRequest{}, fmtError("body", "request body must be valid JSON", err)
+		return parsedRequest{}, wire.Error("body", "request body must be valid JSON", err)
 	}
 
 	var decoder requestDecoder
@@ -55,7 +55,7 @@ func ParseRequest(data []byte) (parsedRequest, error) {
 		if _, ok := err.(*chat.Error); ok {
 			return parsedRequest{}, err
 		}
-		return parsedRequest{}, fmtError("body", "request body must be valid JSON", err)
+		return parsedRequest{}, wire.Error("body", "request body must be valid JSON", err)
 	}
 	return decoder.parse()
 }
@@ -221,7 +221,7 @@ func (d requestDecoder) parse() (parsedRequest, error) {
 	if d.n.Present() {
 		n, err := decodeInt(d.n, "n")
 		if err != nil {
-			return parsedRequest{}, fmtError("n", "must be an integer", err)
+			return parsedRequest{}, wire.Error("n", "must be an integer", err)
 		}
 		if n == nil || *n != 1 {
 			return parsedRequest{}, chat.Unsupported("n", "only n=1 is supported")
@@ -230,7 +230,7 @@ func (d requestDecoder) parse() (parsedRequest, error) {
 	if d.logprobs.Present() {
 		enabled, err := decodeBool(d.logprobs, "logprobs")
 		if err != nil {
-			return parsedRequest{}, fmtError("logprobs", "must be a boolean", err)
+			return parsedRequest{}, wire.Error("logprobs", "must be a boolean", err)
 		}
 		if enabled != nil && *enabled {
 			return parsedRequest{}, chat.Unsupported("logprobs", "log probabilities are not supported")
@@ -717,12 +717,12 @@ func parseStop(value field) ([]string, error) {
 	if value.Type == jsonparser.String {
 		stop, _, err := decodeString(value, "stop")
 		if err != nil {
-			return nil, fmtError("stop", "must be a string or array of strings", err)
+			return nil, wire.Error("stop", "must be a string or array of strings", err)
 		}
 		return []string{stop}, nil
 	}
 	if value.Type != jsonparser.Array {
-		return nil, fmtError("stop", "must be a string or array of strings", wire.ErrType)
+		return nil, wire.Error("stop", "must be a string or array of strings", wire.ErrType)
 	}
 	stop := make([]string, 0, 4)
 	var parseErr error
@@ -745,7 +745,7 @@ func parseStop(value field) ([]string, error) {
 		if parseErr == nil {
 			parseErr = err
 		}
-		return nil, fmtError("stop", "must be a string or array of strings", parseErr)
+		return nil, wire.Error("stop", "must be a string or array of strings", parseErr)
 	}
 	return stop, nil
 }
@@ -766,7 +766,7 @@ func parseModalities(value field, param string) (chat.Modality, error) {
 		}
 		name, err := wire.String(raw, typ)
 		if err != nil {
-			parseErr = fmtError(param, "must contain strings", err)
+			parseErr = wire.Error(param, "must contain strings", err)
 			return
 		}
 		switch name {
@@ -1221,13 +1221,13 @@ func parseMetadata(value field) (map[string]string, error) {
 		return nil, nil
 	}
 	if value.Type != jsonparser.Object {
-		return nil, fmtError("metadata", "must be an object of strings", wire.ErrType)
+		return nil, wire.Error("metadata", "must be an object of strings", wire.ErrType)
 	}
 	metadata := make(map[string]string)
 	if err := jsonparser.ObjectEach(value.Raw, func(key, raw []byte, typ jsonparser.ValueType, _ int) error {
 		decoded, err := wire.String(raw, typ)
 		if err != nil {
-			return fmtError("metadata", "must be an object of strings", err)
+			return wire.Error("metadata", "must be an object of strings", err)
 		}
 		metadata[string(key)] = decoded
 		return nil
@@ -1235,7 +1235,7 @@ func parseMetadata(value field) (map[string]string, error) {
 		if _, ok := err.(*chat.Error); ok {
 			return nil, err
 		}
-		return nil, fmtError("metadata", "must be an object of strings", err)
+		return nil, wire.Error("metadata", "must be an object of strings", err)
 	}
 	return metadata, nil
 }
